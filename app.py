@@ -1,7 +1,7 @@
 import os
 from urllib.parse import quote
 
-from flask import Flask, render_template
+from flask import Flask, jsonify, render_template, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from interpreter import views
@@ -23,6 +23,13 @@ app.jinja_env.filters["urlencode"] = lambda value: quote(value or "")
 @app.errorhandler(404)
 def not_found(_error):
     return render_template("404.html"), 404
+
+
+@app.errorhandler(500)
+def server_error(_error):
+    if request.path.startswith("/api/"):
+        return jsonify({"status": "error", "success": False, "message": "This variant could not be interpreted."}), 500
+    return render_template("500.html", mutation=request.form.get("mutation", "")), 500
 
 
 application = app

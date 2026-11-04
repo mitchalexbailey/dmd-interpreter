@@ -36,6 +36,17 @@ In addition to predicted consequences of genetic variants, the tool integrates t
   exit
   ```
 
+### Running the tests
+
+- Install the test dependencies and run everything (a few minutes):
+
+  ```
+  pip install -r requirements-dev.txt
+  pytest
+  ```
+
+- `pytest -m "not slow"` skips the exhaustive checks and takes seconds.
+
 ### Installing DOVE on an Apache2 environment
 
 - _Requires mod-wsgi_.

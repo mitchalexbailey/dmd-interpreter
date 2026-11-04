@@ -49,6 +49,7 @@
                 </a>
             </p>
             <div id="examples-collapse" class="collapse text-left" style="background:#f0f4f8; padding: 15px; border-radius: 8px;">
+                <button type="button" class="btn btn-modern" onclick="document.getElementById('mutation-input').value='c.4806A>T'">c.4806A>T</button>
                 <button type="button" class="btn btn-modern" onclick="document.getElementById('mutation-input').value='c.183delA'">c.183delA</button>
                 <button type="button" class="btn btn-modern" onclick="document.getElementById('mutation-input').value='Deletion of exons 52-63'">Deletion of exons 52-63</button>
                 <button type="button" class="btn btn-modern" onclick="document.getElementById('mutation-input').value='dup ex 54'">dup ex 54</button>
@@ -83,6 +84,8 @@
         
         <ul class="nav nav-tabs">
             <li class="active"><a data-toggle="tab" href="#overview-tab">Overview</a></li>
+            <li><a data-toggle="tab" href="#insilico-tab"><i>In Silico</i> Predictions</a></li>
+            <li><a data-toggle="tab" href="#therapies-tab">Therapies</a></li>
             <li><a data-toggle="tab" href="#myvariant-tab">MyVariant.info</a></li>
         </ul>
         
@@ -97,12 +100,79 @@
                         <tr><td><b>Exons</b></td><td><b id="res-exons"></b></td></tr>
                         <tr><td><b>Domains</b></td><td id="res-domains"></td></tr>
                         <tr><td><b>Length</b></td><td><span id="res-length"></span> nucleotides</td></tr>
-                        <tr><td><b>Predicted Consequence</b></td><td id="res-consq"></td></tr>
+                        <tr><td><b>Predicted Consequence</b></td><td><span id="res-consq"></span><div id="res-frame-notes"></div></td></tr>
+                        <tr><td><b>Therapies Available or In Development</b></td><td id="res-therapy"></td></tr>
+                        <tr><td><b><i>In Silico</i> Predictions</b></td><td id="res-insilico-summary"></td></tr>
                         <tr><td><b>ClinVar</b></td><td id="res-clinvar"></td></tr>
                     </tbody>
                 </table>
             </div>
             
+            <div id="insilico-tab" class="tab-pane fade">
+                <div id="res-insilico-none" class="jumbotron" style="display: none;">
+                    <h3 style="text-align:center;">Splice site and splice motif predictions are not made for large mutations.</h3>
+                </div>
+                <div id="res-insilico-detail">
+                    <div class="row">
+                        <div class="col-md-6">
+                            <h3>Functional Predictions from dbNSFPv3.0</h3>
+                            <table class="table table-bordered">
+                                <thead><tr><th colspan="2">Negative functional prediction vote (by algorithm): <span id="res-nsfp-score"></span></th></tr></thead>
+                                <tbody>
+                                    <tr><td>SIFT</td><td id="res-sift"></td></tr>
+                                    <tr><td>PolyPhen</td><td id="res-polyphen"></td></tr>
+                                    <tr><td>LRT</td><td id="res-lrt"></td></tr>
+                                    <tr><td>MutationTaster</td><td id="res-mutationtaster"></td></tr>
+                                    <tr><td>MutationAssessor</td><td id="res-mutationassessor"></td></tr>
+                                    <tr><td>FATHMM</td><td id="res-fathmm"></td></tr>
+                                    <tr><td>PROVEAN</td><td id="res-provean"></td></tr>
+                                    <tr><td>MetaSVM</td><td id="res-metasvm"></td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="col-md-6">
+                            <h3>Splicing Motifs</h3>
+                            <table class="table table-bordered">
+                                <thead><tr><th>Motif</th><th>Scoring used</th><th>Type</th><th>Relative change</th></tr></thead>
+                                <tbody>
+                                    <tr><td rowspan="2">Exon Splice Enhancer (ESE)</td><td>Rescue-ESE</td><td><i>NA</i></td><td id="res-rescueese"></td></tr>
+                                    <tr id="res-esefinder-row"><td>ESEFinder</td></tr>
+                                    <tr><td>Exon Splice Silencer (ESS)</td><td>Fas-ESS Hexamers</td><td><i>NA</i></td><td id="res-ess"></td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                    <h3>Splice sites</h3>
+                    <p>A MaxEnt score of &gt;3 is considered significant.</p>
+                    <table class="table table-bordered">
+                        <thead>
+                            <tr><th>Site type</th><th>Reference MaxEnt score</th><th>Mutant MaxEnt score</th><th>Percent change</th></tr>
+                        </thead>
+                        <tbody id="res-splice-rows"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div id="therapies-tab" class="tab-pane fade">
+                <div class="row">
+                    <div class="col-md-6">
+                        <h3>Exon Skipping Therapy</h3>
+                        <table class="table table-bordered">
+                            <thead><tr><th>Theoretical exon skips</th></tr></thead>
+                            <tbody id="res-skips"></tbody>
+                        </table>
+                    </div>
+                    <div class="col-md-6">
+                        <h3>Readthrough Therapy</h3>
+                        <table class="table table-bordered">
+                            <thead><tr><th>Theoretical eligibility</th></tr></thead>
+                            <tbody><tr><td id="res-readthrough"></td></tr></tbody>
+                        </table>
+                    </div>
+                </div>
+                <p>Please also visit <a href="https://clinicaltrials.gov/search?cond=Duchenne%20Muscular%20Dystrophy" target="_blank">ClinicalTrials.gov</a> or your national/local clinical trial registry for the most up-to-date therapeutic possibilities.</p>
+            </div>
+
             <div id="myvariant-tab" class="tab-pane fade">
                 <div id="res-myvariant"></div>
             </div>
@@ -110,6 +180,8 @@
     </div>
 
 </div>
+
+{% include 'footer.html' %}
 
 <!-- Libraries -->
 <script src="https://ajax.googleapis.com/ajax/libs/jquery/1.11.3/jquery.min.js"></script>

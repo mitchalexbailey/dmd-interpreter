@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>DMD Interpreter</title>
+    <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.3.6/css/bootstrap.min.css" integrity="sha384-1q8mTJOASx8j1Au+a5WDVnPi2lkFfwwEAa8hDDdjZlpLegxhjVME1fgjWPGmkzs7" crossorigin="anonymous">
+    <link rel="stylesheet" href="{{ url_for('static', filename='modern.css') }}">
+</head>
+<body>
+<div class="container" style="margin-top: 30px;">
+    <div class="well text-center">
+        <h3>Sorry, DOVE could not interpret {% if mutation %}<b>{{ mutation }}</b>{% else %}this variant{% endif %}.</h3>
+        <p>This is a problem with DOVE, not with your input. Please <a href="mailto:dove.dmd.interpreter@gmail.com?Subject=DOVE%20Web%20App">let us know</a> which variant you entered, or <a href="{{ url_for('index') }}">try another variant</a>.</p>
+    </div>
+</div>
+</body>
+</html>

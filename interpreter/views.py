@@ -1,17 +1,29 @@
 from functools import lru_cache
-from math import ceil, floor
+from math import floor
 import csv
+import logging
 import os
 import pprint
 import re
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlencode
 
 from flask import render_template, request, jsonify
 from markupsafe import Markup, escape
 
-interpreter_dir = os.path.dirname(__file__)
+interpreter_dir = os.path.dirname(os.path.abspath(__file__))
+logger = logging.getLogger(__name__)
+
+# Length of the Dp427m coding sequence in nucleotides, including the stop codon.
+CODING_LENGTH = 11058
+
+FIRST_EXON_SKIP_NOTE = """This includes the first exon of the gene - exon skipping will not have an effect. An internal ribosome entry site has been described downstream of this deletion (<a target="_blank" href="http://www.ncbi.nlm.nih.gov/pmc/articles/PMC2663021/">PubMed</a>)."""
+LAST_EXON_SKIP_NOTE = """This includes the last exon of the <i>DMD</i> gene. Exon skipping to restore the reading frame is not predicted to have an effect."""
+
+# Longer than any variant description, and short enough to keep number parsing safe.
+MAX_INPUT_LENGTH = 500
 
 UCSC_INFO = [
     12,
@@ -348,7 +360,388 @@ def index():
     return render_template("index.html")
 
 
+def _strip_thousands_separators(text):
+    return re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
+
+
+def _requested_assembly(text):
+    """Returns "GRCh38", "GRCh37", or None if the input does not name an assembly."""
+    upper = text.upper()
+    if "GRCH37" in upper or "HG19" in upper or "NC_000023.10" in upper:
+        return "GRCh37"
+    if "GRCH38" in upper or "HG38" in upper or "NC_000023.11" in upper:
+        return "GRCh38"
+    return None
+
+
+def _strip_assembly_label(text):
+    return re.sub(r"\((?:GRCH3[78]|HG19|HG38)\)", "", text, flags=re.IGNORECASE)
+
+
+def _parse_genomic_interval(text):
+    """
+    Returns a dict describing a two-coordinate genomic interval, or None if the input is not one.
+        start, end: ints, ordered genomic coordinates
+        kind: "del", "dup", or None if the input does not say
+        assembly: "GRCh38", "GRCh37", or None if the input does not say
+
+    Accepts chrX:32,603,868-33,141,513 and g.32603868_33141513dup style input.
+    Intervals with uncertain ends, such as g.(?_123)_(456_?)dup, are not handled here.
+    """
+    if "(" in _strip_assembly_label(text):
+        return None
+    cleaned = _strip_thousands_separators(_strip_reference_ids(text))
+    upper = cleaned.upper()
+    if not re.search(r"CHRX|G\.|^\s*X:|:\s*\d", upper) and _requested_assembly(text) is None and "NC_" not in text.upper():
+        return None
+    match = re.search(r"(\d{7,9})\s*(?:-|_|–|—|\.\.|TO)\s*(\d{7,9})", upper)
+    if not match:
+        return None
+    start, end = sorted((int(match.group(1)), int(match.group(2))))
+    kind = None
+    if "DEL" in upper and "INS" not in upper:
+        kind = "del"
+    elif "DUP" in upper:
+        kind = "dup"
+    elif "INS" in upper or ">" in upper:
+        return None
+    return {"start": start, "end": end, "kind": kind, "assembly": _requested_assembly(text)}
+
+
+def _exon_genomic_span(exon, genomic_positions):
+    """
+    Returns (low, high) inclusive genomic coordinates of an exon on the plus strand.
+
+    The tables store the low end 0-based, so the last base of the exon is one above it.
+    """
+    row = genomic_positions[exon]
+    return min(row[1], row[2]) + 1, max(row[1], row[2])
+
+
+def _genomic_to_breakpoint(pos, exon_positions, genomic_positions):
+    """
+    Returns (cDNA base, intronic offset) for a genomic coordinate inside the gene.
+
+    DMD is on the minus strand, so higher genomic coordinates are upstream.
+    Positions past either end of the transcript map to its first or last base.
+    """
+    if pos > _exon_genomic_span(1, genomic_positions)[1]:
+        return exon_positions[0][1], 0
+    if pos < _exon_genomic_span(79, genomic_positions)[0]:
+        return exon_positions[-1][2], 0
+    for index, line in enumerate(exon_positions):
+        exon = line[0]
+        low, high = _exon_genomic_span(exon, genomic_positions)
+        if low <= pos <= high:
+            return line[1] + (high - pos), 0
+        next_high = _exon_genomic_span(exon + 1, genomic_positions)[1]
+        if next_high < pos < low:
+            to_previous_exon = low - pos
+            to_next_exon = pos - next_high
+            if to_previous_exon <= to_next_exon:
+                return line[2], to_previous_exon
+            return exon_positions[index + 1][1], -to_next_exon
+    return None, 0
+
+
+def _format_breakpoint(base, offset):
+    if offset == 0:
+        return str(base)
+    return "%d%+d" % (base, offset)
+
+
+def _breakpoint_to_genomic(base, offset, exon_positions, genomic_positions):
+    for line in exon_positions:
+        if line[1] <= base <= line[2]:
+            return _exon_genomic_span(line[0], genomic_positions)[1] - (base - line[1]) - offset
+    return None
+
+
+def _exons_in_range(first, last, exon_positions):
+    """Returns the numbers of the exons at least partly inside c.first..c.last."""
+    return [line[0] for line in exon_positions if line[1] <= last and line[2] >= first]
+
+
+def _parse_intronic_breakpoints(text):
+    """
+    Returns (left base, left offset, right base, right offset, kind) for a del or dup with
+    at least one intronic breakpoint, such as c.93+100_187-100del, or None for any other input.
+
+    An unknown offset, as in c.187-?_960+?del, is returned as 1 with the sign given: the
+    breakpoint is somewhere in that intron, which is all the reading frame depends on.
+    """
+    compact = re.sub(r"\s", "", text)
+    match = re.fullmatch(r"c\.(\d+)([+-](?:\d+|\?))?_(\d+)([+-](?:\d+|\?))?(del|dup)[ACGT]*", compact, re.IGNORECASE)
+    if not match or (match.group(2) is None and match.group(4) is None):
+        return None
+    left_offset, right_offset = [int((group or "0").replace("?", "1")) for group in (match.group(2), match.group(4))]
+    return int(match.group(1)), left_offset, int(match.group(3)), right_offset, match.group(5).lower()
+
+
+def _coding_range(left_base, left_offset, right_base, right_offset, exon_positions):
+    """
+    Returns (first, last) coding bases between two breakpoints, or None if an offset is not
+    anchored on an exon boundary. first > last means no coding base lies between them.
+
+    A + offset sits after the last base of an exon, a - offset before the first base of one.
+    """
+    exon_starts = {line[1] for line in exon_positions}
+    exon_ends = {line[2] for line in exon_positions}
+    for base, offset in ((left_base, left_offset), (right_base, right_offset)):
+        if (offset > 0 and base not in exon_ends) or (offset < 0 and base not in exon_starts):
+            return None
+    first = left_base + 1 if left_offset > 0 else left_base
+    last = right_base - 1 if right_offset < 0 else right_base
+    return first, last
+
+
+def _exon_list_text(exons):
+    if not exons:
+        return "none"
+    if len(exons) == 1:
+        return str(exons[0])
+    return "%d-%d" % (exons[0], exons[-1])
+
+
+def _breakpoint_note(first, last, left_offset, right_offset, exon_positions):
+    """Returns a statement of which exons a breakpoint pair removes, and how sure that is."""
+    affected = _exons_in_range(first, last, exon_positions)
+    starts_at_exon = first in {line[1] for line in exon_positions}
+    ends_at_exon = last in {line[2] for line in exon_positions}
+    exon_text = ("exon " if len(affected) == 1 else "exons ") + _exon_list_text(affected)
+    if starts_at_exon and ends_at_exon:
+        if left_offset == 0 or right_offset == 0:
+            return "The reading frame is assessed from whole " + exon_text + "."
+        return "Both breakpoints are intronic, so the reading frame is assessed from whole " + exon_text + "."
+    return (
+        "A breakpoint falls inside " + exon_text + " and removes a splice site. The reading frame shown "
+        "counts only the coding bases removed (c.%d_%d); the actual splicing outcome cannot be "
+        "predicted from DNA alone, so RNA analysis is recommended." % (first, last)
+    )
+
+
+def _interpret_breakpoints(user_input, parsed, assembly_note=None):
+    """
+    Returns the interpretation of a del/dup with intronic breakpoints, or None to fall through.
+
+    The frame depends only on the coding bases between the breakpoints, so the variant is
+    interpreted as those bases and then reported with the breakpoints the user gave.
+    """
+    data = load_reference_data()
+    exon_positions = data["exon_positions"]
+    left_base, left_offset, right_base, right_offset, kind = parsed
+    coding = _coding_range(left_base, left_offset, right_base, right_offset, exon_positions)
+    if coding is None:
+        body = (
+            Markup("You entered: <span class='text-danger'>")
+            + escape(user_input)
+            + Markup(
+                "</span><br><br>An intronic position must be written from an exon boundary: "
+                "'+' after the last base of an exon, '-' before the first base of an exon."
+            )
+        )
+        return {"status": "triage", "triage": _triage_modal("Check intronic position", body, input_placeholder="Enter a DMD variant")}
+    first, last = coding
+    if first > last:
+        return None
+    position = str(first) if first == last else "%d_%d" % (first, last)
+    payload = _interpret_core("c.%s%s" % (position, kind))
+    if payload.get("status") != "ok":
+        return payload
+    result = payload["result"]
+    low38 = _breakpoint_to_genomic(right_base, right_offset, exon_positions, data["genomic_positions2"])
+    high38 = _breakpoint_to_genomic(left_base, left_offset, exon_positions, data["genomic_positions2"])
+    low19 = _breakpoint_to_genomic(right_base, right_offset, exon_positions, data["genomic_positions3"])
+    high19 = _breakpoint_to_genomic(left_base, left_offset, exon_positions, data["genomic_positions3"])
+    affected = _exons_in_range(first, last, exon_positions)
+    if "?" in user_input:
+        # The genomic fields keep the exon boundaries: the breakpoints themselves are unknown.
+        result["hgvs"] = re.sub(r"\s", "", _strip_reference_ids(user_input).strip(" :"))
+    else:
+        result["hgvs"] = "c.%s_%s%s" % (_format_breakpoint(left_base, left_offset), _format_breakpoint(right_base, right_offset), kind)
+        result["ghgvs"] = "ChrX:%d_%d%s" % (low38, high38, kind)
+        result["ghgvs19"] = "ChrX:%d_%d%s" % (low19, high19, kind)
+    result["user_inp"] = user_input
+    # Both front ends read exons as [first, last].
+    result["exons"] = [affected[0], affected[-1]] if len(affected) > 1 else affected
+    result["frame_notes"].insert(0, _breakpoint_note(first, last, left_offset, right_offset, exon_positions))
+    if assembly_note:
+        result["frame_notes"].insert(0, assembly_note)
+    return payload
+
+
+def _assembly_note(interval, exon_positions, tables):
+    """Returns a statement of the assembly used; if it was assumed, also what the other one would give."""
+    def exons_for(assembly):
+        table = tables[assembly]
+        left = _genomic_to_breakpoint(interval["end"], exon_positions, table)
+        right = _genomic_to_breakpoint(interval["start"], exon_positions, table)
+        coding = _coding_range(left[0], left[1], right[0], right[1], exon_positions)
+        return _exons_in_range(coding[0], coding[1], exon_positions) if coding else []
+
+    if interval["assembly"]:
+        return "Coordinates interpreted on %s, as specified." % interval["assembly"]
+    used = exons_for("GRCh38")
+    other = exons_for("GRCh37")
+    note = "No genome assembly was specified, so GRCh38 (hg38) was assumed."
+    if used != other:
+        note += (
+            " The exons affected differ between assemblies (GRCh37/hg19: %s; GRCh38/hg38: %s). "
+            "Add 'hg19' to your input if these are GRCh37 coordinates."
+            % (_exon_list_text(other), _exon_list_text(used))
+        )
+    return note
+
+
+def _interpret_genomic_interval(user_input, interval):
+    """Returns the interpretation of a chrX:start-end style interval, or None to fall through."""
+    data = load_reference_data()
+    exon_positions = data["exon_positions"]
+    tables = {"GRCh38": data["genomic_positions2"], "GRCh37": data["genomic_positions3"]}
+
+    if interval["kind"] is None:
+        body = (
+            Markup("You entered: <span class='text-danger'>")
+            + escape(user_input)
+            + Markup("</span><br><br>Select the variant type and the genome assembly of these coordinates.")
+        )
+        assemblies = [interval["assembly"]] if interval["assembly"] else ["GRCh38", "GRCh37"]
+        options = []
+        for type_name in ("Duplication", "Deletion"):
+            for assembly in assemblies:
+                value = "%s chrX:%d-%d (%s)" % (type_name, interval["start"], interval["end"], assembly)
+                options.append({"label": value, "value": value, "class": "btn-primary btn-lg"})
+        return {"status": "triage", "triage": _triage_modal("Select variant type", body, options=options)}
+
+    table = tables[interval["assembly"] or "GRCh38"]
+    gene_low = _exon_genomic_span(79, table)[0]
+    gene_high = _exon_genomic_span(1, table)[1]
+    if interval["end"] < gene_low or interval["start"] > gene_high:
+        return None
+    left = _genomic_to_breakpoint(interval["end"], exon_positions, table)
+    right = _genomic_to_breakpoint(interval["start"], exon_positions, table)
+    note = _assembly_note(interval, exon_positions, tables)
+    if left[1] == 0 and right[1] == 0:
+        payload = _interpret_core("c.%d_%d%s" % (left[0], right[0], interval["kind"]))
+        if payload.get("status") == "ok":
+            payload["result"]["user_inp"] = user_input
+            payload["result"]["frame_notes"].insert(0, note)
+        return payload
+    payload = _interpret_breakpoints(user_input, (left[0], left[1], right[0], right[1], interval["kind"]), note)
+    if payload is not None:
+        return payload
+    body = (
+        Markup("You entered: <span class='text-danger'>")
+        + escape(user_input)
+        + Markup("</span><br><br>This interval lies entirely within one intron, so no exon is removed or duplicated and no reading frame change is predicted from DNA alone.")
+    )
+    return {"status": "triage", "triage": _triage_modal("Variant is intronic", body, input_placeholder="Enter a DMD variant")}
+
+
+def _frame_notes(exon_input):
+    """Returns statements of what the reading frame result assumes, for display beside it."""
+    if not exon_input:
+        return []
+    return [
+        "Exon-based input: this result assumes the whole of each listed exon is affected and that "
+        "breakpoints are intronic. If a breakpoint is within an exon, enter the variant with "
+        "c. coordinates, since this can change the reading frame."
+    ]
+
+
+def _apply_terminal_exon_rules(result):
+    """
+    Corrects deletions that remove the start or the stop codon.
+
+    The reading-frame rule compares a shortened transcript with the reference. Without
+    the start or stop codon there is no such comparison, so no frame call is made.
+    """
+    match = re.fullmatch(r"c\.(\d+)_(\d+)del", result["hgvs"])
+    if not match:
+        return
+    start, end = int(match.group(1)), int(match.group(2))
+    if start == 1:
+        result["consequence"] = "<c style='color:red'>Start codon lost</c><br>"
+        result["posskip"] = [FIRST_EXON_SKIP_NOTE]
+        result["frame_notes"].append(
+            "This deletion removes the translation start codon (c.1), so the reading-frame rule does not apply."
+        )
+    elif end >= CODING_LENGTH:
+        result["consequence"] = "<c style='color:red'>Stop codon lost</c><br>"
+        result["posskip"] = [LAST_EXON_SKIP_NOTE]
+        result["frame_notes"].append(
+            "This deletion removes the normal stop codon and 3' end of the gene, so the reading-frame rule does not apply."
+        )
+    else:
+        return
+    result["consequence_message"] = ""
+    result["therapy"] = "<c style='color:orange'>Not currently</c> - Please see 'Therapies' tab"
+
+
 def interpret_variant(mut):
+    """
+    Returns the interpretation of one user input as a dict, always with a "status" key:
+        "ok": "result" holds the values for the results page
+        "triage": "triage" holds a clarifying question for the user
+        "error": "message" says why the input could not be used
+    """
+    if not mut or not mut.strip():
+        return {"status": "error", "success": False, "message": "No input provided."}
+    user_input = mut.strip()
+    if len(user_input) > MAX_INPUT_LENGTH:
+        return {"status": "error", "success": False, "message": "Input is too long to be a variant description."}
+
+    if re.match(r"c\.\(?[-*]", _strip_reference_ids(user_input).strip(" :"), re.IGNORECASE):
+        body = (
+            Markup("You entered: <span class='text-danger'>")
+            + escape(user_input)
+            + Markup(
+                "</span><br><br>This position is in the 5' or 3' untranslated region (c.- or c.*). "
+                "DOVE interprets variants from c.1 to the stop codon and their flanking introns."
+            )
+        )
+        triage = _triage_modal("Position outside the coding sequence", body, input_placeholder="Enter a DMD variant")
+        return {"status": "triage", "triage": triage}
+
+    interval = _parse_genomic_interval(user_input)
+    if interval:
+        payload = _interpret_genomic_interval(user_input, interval)
+        if payload is not None:
+            return payload
+
+    breakpoints = _parse_intronic_breakpoints(_strip_reference_ids(user_input).strip(" :"))
+    if breakpoints:
+        payload = _interpret_breakpoints(user_input, breakpoints)
+        if payload is not None:
+            return payload
+
+    return _interpret_core(user_input)
+
+
+def _motif_results(ese, ese_finder, ess, type_ese):
+    """Returns the Rescue-ESE, ESEFinder and ESS values shown on the In Silico Predictions tab."""
+    rescueese = "<c style='color:red'>Disruption of ESE</c>" if ese else "<c style='color:green'>No change predicted</c>"
+    if ese_finder:
+        names = "<br>".join(item[0] for item in type_ese)
+        changes = "<br>".join(item[2] for item in type_ese)
+        esefinder = "<td>%s<br></td><td>%s<br></td>" % (names, changes)
+    else:
+        esefinder = "<td>None</td><td><c style='color:green'>No motifs significantly changed</c></td>"
+    if ess:
+        ess_message = "<c style='color:red'>Mutation creates a novel ESS motif</c>"
+    else:
+        ess_message = "<c style='color:green'>No ESS motifs created</c>"
+    return rescueese, esefinder, ess_message
+
+
+def _change_size(length_mutation):
+    """Returns the size of a change; a delins length is a [deleted, inserted, text] list."""
+    if type(length_mutation) == list:
+        return max(item for item in length_mutation if type(item) == int)
+    return length_mutation
+
+
+def _interpret_core(mut):
     if not mut:
         return {"status": "error", "success": False, "message": "No input provided."}
     user_input = mut.strip()
@@ -458,6 +851,9 @@ def interpret_variant(mut):
     bounds38 = _genomic_bounds(genomic_positions2)
     bounds19 = _genomic_bounds(genomic_positions3)
     genomic_input = _is_genomic_input(mut, bounds38, bounds19, len_ref)
+    # chrX contains an X, which is not exon notation.
+    if genomic_input:
+        ex_input = False
 
     if genomic_input and mutype == "Invalid mutation":
         upper = mut.upper()
@@ -661,7 +1057,7 @@ def interpret_variant(mut):
                 else:
                     if len(num_list) == 1:
                         pm_change = genomic_dna[min(positions_in_genomic1)]
-                    if len(num_list)>1 and length_mutation < 4:
+                    if len(num_list)>1 and _change_size(length_mutation) < 4:
                         pm_change = genomic_dna[min(positions_in_genomic1):max(positions_in_genomic1)]
             cDNA, mut_genomic_dna =  alter_cDNA(reference_cdna, num_list, positions_in_genomic1, length_mutation, mutype, pm_change, genomic_dna, intron_only)
             ese, ess, ese_finder, type_ese, type_ess = ese_find(cDNA, reference_cdna, ese_sites, ess_sites, positions_in_genomic1, genomic_dna, length_mutation, mut_genomic_dna)
@@ -672,7 +1068,11 @@ def interpret_variant(mut):
             CV = ClinVar(mv_results, standard_hgvs)
             mutype = "Intronic"
             exon_numbers = "Intronic"
-            domains = "Intron only"
+            ds = "Intron only"
+            posskip = [
+                "This variant is intronic. Exon skipping eligibility depends on its effect on splicing, "
+                "which requires RNA analysis to determine."
+            ]
             consequence_statement = "See <i>In Silico</i> predictions - splice site and splice motif changes"
             therapy = "If splicing changes are predicted, RNA analysis is required to determine eligibility for therapy."
             if len(splice_test) > 1:
@@ -683,9 +1083,10 @@ def interpret_variant(mut):
                         temp = """<td>%s</td><td>%s</td><td>%s</td><td>%s</td>""" % (str(splice_test[i+4]), str(splice_test[i+1]), str(splice_test[i+3]), str(splice_test[i+6]))
                         splice_result += [temp]
                         i += 7
-            if (ese or ese_finder or ess) and (length_mutation < 30 or mutype=="Deletion/Insertion"):
+            if (ese or ese_finder or ess) and (_change_size(length_mutation) < 30 or mutype=="Deletion/Insertion"):
                 ese_message = "<c style='color:red'><b>Changes to splice regulatory element(s) predicted</b></c>"
-            if path_pred > 0 and length_mutation < 30:
+                motif_message = ese_message
+            if path_pred > 0 and _change_size(length_mutation) < 30:
                 nsfp_score = ''
                 if path_pred > 2 and path_pred < 6:
                     nsfp_score += "<c style='color:orange'><b>"
@@ -693,11 +1094,18 @@ def interpret_variant(mut):
                     nsfp_score += "<c style='color:green'><b>"
                 if path_pred >=6:
                     nsfp_score += "<c style='color:red'><b>"
-                nsfp_message += "%s %s/8 </b></c> <b>prediction algorithms indicate negative impact on protein function.</b><br>" % str(nsfp_score, path_pred)
-            if length_mutation < 30 or mutype=="Deletion/Insertion":
+                nsfp_message += "%s %s/8 </b></c> <b>prediction algorithms indicate negative impact on protein function.</b><br>" % (nsfp_score, path_pred)
+            if _change_size(length_mutation) < 30 or mutype=="Deletion/Insertion":
                 insilico_message = "<i>Please check the 'In Silico Predictions' for more details</i>"
-            if length_mutation >= 30 and mutype!="Deletion/Insertion":
+            if _change_size(length_mutation) >= 30 and mutype!="Deletion/Insertion":
                 insilico_message = "<i>In Silico predictions are not made for this mutation type.<br><br>Please see </i><b>'Predicted consequence'</b><i> for reading frame changes, and </i><b>'The Reading-frame Rule'</b><i> in resources for more information</i>"
+            if _change_size(length_mutation) < 30:
+                rescueese, esefinder, ess_message = _motif_results(ese, ese_finder, ess, type_ese)
+                if len(splice_test) < 7:
+                    splice_message2 = "<c style='color:green'>No changes predicted</c>"
+            else:
+                large_deletion = True
+                splice_message2 = "<c style='color:orange'><b>Predictions are not made for this type of mutation</b></c>"
             if 'Pathogenic' in CV:
                 cv += "<c style='color:red'>"
             if 'Benign' in CV:
@@ -724,7 +1132,7 @@ def interpret_variant(mut):
                     if mutype == "Deletion" or mutype == "Duplication":
                         if len(num_list) == 1:
                             pm_change = genomic_dna[min(positions_in_genomic1)]
-                        if len(num_list)>1 and length_mutation < 4:
+                        if len(num_list)>1 and _change_size(length_mutation) < 4:
                             pm_change = genomic_dna[min(positions_in_genomic1)-1:max(positions_in_genomic1)]
                 cDNA, mut_genomic_dna = alter_cDNA(reference_cdna, num_list, positions_in_genomic1, length_mutation, mutype, pm_change, genomic_dna, intron_only)
                 if ("Insertion" in mutype or mutype == "Point mutation") and len(pm_change) == 0:
@@ -787,7 +1195,7 @@ def interpret_variant(mut):
                     if frame_shift:
                         aa_seqgapped = aa_seq
                     aa_change, align, PTC = easy_align(aa_ref, aa_seqgapped, mutype, frame_shift)
-                    if len(exon_ints)!=0 and length_mutation > 31:
+                    if len(exon_ints)!=0 and _change_size(length_mutation) > 31:
                         posskip = possible_skips(exon_ints, length_mutation, reference_cdna, frame_shift, exon_positions, mutype, num_list, aa_ref)
 
                 if mutype == "Duplication":
@@ -867,19 +1275,20 @@ def interpret_variant(mut):
                         temp2 = "\n<br><c style='color:orange'>(Change at boundary: ", PTC, ")</c>"
                         temp2 = ''.join(temp2)
                         temp += temp2
-                    if length_mutation > 31:
+                    if _change_size(length_mutation) > 31:
                         if PTC == '':
                             temp2 = "\n<br><c style='color:green'>(No change predicted at boundary of exon ",str(min(exon_ints)-1), " and exon ", str(max(exon_ints)+1), ")</c>"
                             temp2 = ''.join(temp2)
                             temp += temp2
                     consequence_statement = temp
-                if (len(posskip)>0 and frame_shift and length_mutation>30) or nonsense:
+                has_skip = any("<b>Exon" in item and "STOP CODON" not in item for item in posskip) and not part
+                if (has_skip and frame_shift and _change_size(length_mutation)>30) or nonsense:
                     therapy = "<c style='color:green'>Possibly</c> - Please see 'Therapies' tab"
-                elif (len(posskip)==0 and not nonsense) or (len(posskip)>0 and not frame_shift) or (length_mutation <= 30 and not nonsense):
+                else:
                     therapy = "<c style='color:orange'>Not currently</c> - Please see 'Therapies' tab"
                 if len(splice_test) > 1:
                     splice_message = "<c style='color:red'><b>Splice site alteration predicted</b></c>"
-                if (ese or ese_finder or ess) and (length_mutation < 30 or mutype=="Deletion/Insertion"):
+                if (ese or ese_finder or ess) and (_change_size(length_mutation) < 30 or mutype=="Deletion/Insertion"):
                     motif_message = "<c style='color:red'><b>Changes to splice regulatory element(s) predicted</b></c>"
                 if missense:
                     nsfp_message =''
@@ -926,35 +1335,7 @@ def interpret_variant(mut):
                 fathmm = nsfp_results[6]
                 provean = nsfp_results[7]
                 metasvm = nsfp_results[8]
-                if ese:
-                    rescueese = "<c style='color:red'>Disruption of ESE</c>"
-                if not ese:
-                    rescueese = "<c style='color:green'>No change predicted</c>"
-                if not ese_finder:
-                    esefinder += """
-                    <td>None</td>
-                    <td><c style='color:green'>No motifs significantly changed</c></td>"""
-                if ese_finder:
-                    i = 0
-                    esefinder += """
-                    <td>"""
-                    while i<len(type_ese):
-                        esefinder += type_ese[i][0]
-                        esefinder += "<br>"
-                        i+=1
-                    esefinder += """
-                    </td>
-                    <td>"""
-                    i=0
-                    while i<len(type_ese):
-                        esefinder += type_ese[i][2]
-                        esefinder += "<br>"
-                        i+=1
-                    esefinder += "</td>"
-                if ess:
-                    ess_message = "<c style='color:red'>Mutation creates a novel ESS motif</c>"
-                if not ess:
-                    ess_message = "<c style='color:green'>No ESS motifs created</c>"
+                rescueese, esefinder, ess_message = _motif_results(ese, ese_finder, ess, type_ese)
                 if len(splice_test)<7:
                     splice_message2 = "<c style='color:green'>No changes predicted</c>"
                 if len(splice_test)>=7:
@@ -983,10 +1364,10 @@ def interpret_variant(mut):
             elif not frame_shift:
                 posskip = []
                 posskip += ["<c style='color:gray'><b>There is no frameshift predicted.</b></c>"]
-            elif length_mutation < 32:
+            elif _change_size(length_mutation) < 32:
                 posskip = []
                 posskip += ["This variant type (missense; nonsense; small insertion, deletion, indel; or splice-affecting) has not been clinically tested in <i>DMD</i> with exon skip therapy."]
-            elif len(posskip) == 0 and length_mutation >= 32:
+            elif len(posskip) == 0 and _change_size(length_mutation) >= 32:
                 posskip += ["There are no theoretical exon skips predicted to apply to this mutation."]
 
             if nonsense and not frame_shift:
@@ -1105,9 +1486,7 @@ def interpret_variant(mut):
         except:
             mv_results_formatted = "No myVariantInfo results available"
             mv_disable = True
-    return {
-        "status": "ok",
-        "result": {
+    result = {
             "transcript": transcript,
             "user_inp": user_input,
             "mutype": mutype,
@@ -1152,8 +1531,10 @@ def interpret_variant(mut):
             "mv_results": mv_results,
             "mv_format": mv_results_formatted,
             "mv_disable": mv_disable,
-        },
     }
+    result["frame_notes"] = _frame_notes(ex_input and not genomic_input)
+    _apply_terminal_exon_rules(result)
+    return {"status": "ok", "result": result}
 
 
 def results():
@@ -1393,7 +1774,7 @@ def HGVS(positions, positions2, mtype, search_term, leng, ex_input, intron_list,
 				if len(intron_list[0]) != 0 or len(intron_list[1]) != 0:
 					if min(positions) in intron_list[0]:
 						if max(positions) in intron_list[0] and len(intron_list[0])>1:
-							notation = str(min(positions)),"+",str(intron_list[0][1]),"_",str(max(positions)),"+",str(intron_list[0][3]), pm_pre, search_term, pm_change
+							notation = str(min(positions)),"+",str(intron_list[0][1]),"_",str(max(positions)),"+",str(intron_list[0][-1]), pm_pre, search_term, pm_change
 						if max(positions) in intron_list[1]:
 							neg_offset = intron_list[1][1]
 							notation = str(min(positions)),"+",intron_list[0][1],"_",str(max(positions)),"-",str(abs(neg_offset)), pm_pre, search_term, pm_change
@@ -1405,16 +1786,16 @@ def HGVS(positions, positions2, mtype, search_term, leng, ex_input, intron_list,
 							notation = str(min(positions)),"-",str(abs(neg_offset)),"_",str(max(positions)),"+",str(intron_list[0][1]), pm_pre, search_term, pm_change
 						if max(positions) in intron_list[1] and len(intron_list[1])>1:
 							neg_offset = intron_list[1][1]
-							neg_offset2 = intron_list[1][3]
+							neg_offset2 = intron_list[1][-1]
 							notation = str(min(positions)),"-",str(abs(neg_offset)),"_",str(max(positions)),"-",str(abs(neg_offset2)), pm_pre, search_term, pm_change
 						if max(positions) not in intron_list[0] and max(positions) not in intron_list[1]:
 							neg_offset = intron_list[1][1]
 							notation = str(min(positions)),"-",str(abs(neg_offset)),"_",str(max(positions)), pm_pre, search_term, pm_change
 					if max(positions) in intron_list[0] and min(positions) not in intron_list[0] and min(positions) not in intron_list[1]:
 						if max(positions) in intron_list[0]:
-							notation = str(min(positions)),"_",str(max(positions)),"+",str(intron_list[0][3]), pm_pre, search_term, pm_change
+							notation = str(min(positions)),"_",str(max(positions)),"+",str(intron_list[0][-1]), pm_pre, search_term, pm_change
 						if max(positions) in intron_list[1]:
-							notation = str(min(positions)),"_",str(max(positions)),"-",str(intron_list[0][3]), pm_pre, search_term, pm_change
+							notation = str(min(positions)),"_",str(max(positions)),"-",str(intron_list[0][-1]), pm_pre, search_term, pm_change
 			if mtype == "Deletion/Insertion":
 				notation = str(min(positions)),"_",str(max(positions)),"delins", pm_change
 			# if len(positions) == 1:
@@ -1446,8 +1827,8 @@ def HGVS(positions, positions2, mtype, search_term, leng, ex_input, intron_list,
 				notation2 = str(min(positions2)),"_",str(max(positions2)),pm_pre,search_term,pm_change
 			else:
 				print("uncaught issue in genomic HGVS()")
-	notation = ''.join(notation)
-	notation2 = ''.join(notation2)
+	notation = ''.join(str(item) for item in notation)
+	notation2 = ''.join(str(item) for item in notation2)
 	hgvs += notation
 	hgvs2 += notation2
 	return hgvs, hgvs2
@@ -1650,6 +2031,34 @@ def exons(positions, ex_bounds, ex_input, mut, part, override=False):
 
 	
 	
+def _scored_splice_changes(ref_frag, mut_frag, window, side):
+	"""
+	Returns a flat list with 7 items per splice site whose MaxEnt score changed:
+		[ref fragment, ref score, mutated fragment, mutated score, side, change, percent change]
+
+	Each window of the reference fragment is compared with the same window of the mutated fragment.
+	"""
+	ref_windows = [ref_frag[i:i + window] for i in range(len(ref_frag) - window + 1)]
+	mut_windows = [mut_frag[i:i + window] for i in range(len(ref_frag) - window + 1)]
+	ref_scores = maxent(ref_windows, side)
+	mut_scores = maxent(mut_windows, side)
+	changes = []
+	for index, (ref_score, mut_score) in enumerate(zip(ref_scores, mut_scores)):
+		ref_value = float(ref_score)
+		mut_value = float(mut_score)
+		change = mut_value - ref_value
+		if change == 0 or (ref_value <= 3 and mut_value <= 3):
+			continue
+		if ref_value == 0:
+			percent_html = "<c style='color:red'>N/A</c>"
+		else:
+			percent_html = "<c style='color:red'>%+.2f%% </c>" % ((change / abs(ref_value)) * 100)
+		changes += [ref_windows[index], ref_score, mut_windows[index], mut_score, "<b> %s </b>" % side, "%+.2f" % change, percent_html]
+	return changes
+
+
+
+
 def splice_check(gen_pos, length_mutation, mut_genomic_dna, genomic_dna):
 	"""
 	Returns a list (len=7):
@@ -1676,50 +2085,8 @@ def splice_check(gen_pos, length_mutation, mut_genomic_dna, genomic_dna):
 		acceptor_mfrag = mut_genomic_dna[min(gen_pos)-22:min(gen_pos)+23]
 		donor_frag = genomic_dna[min(gen_pos)-8:min(gen_pos)+9]
 		acceptor_frag = genomic_dna[min(gen_pos)-22:min(gen_pos)+23]
-		i = 0
-		donor_frags = []
-		donor_mfrags = []
-		while i < len(donor_frag) - 8:
-			donor_frags += [donor_frag[i:i+9]]
-			donor_mfrags += [donor_mfrag[i:i+9]]
-			i+=1
-		side = 'Donor'
-		ref_score = maxent(donor_frags, side)
-		mut_score = maxent(donor_mfrags, side)
-		for index, ref_item in enumerate(ref_score):
-			if float(ref_item) > 3 or float(mut_score[index]) > 3:
-				change = float(mut_score[index]) - float(ref_item)
-				percent = (change/abs(float(ref_item))) *100
-				if percent > 0:
-					percent_html = f"<c style='color:red'>+{str('%.2f' % percent)}% </c>"
-				if percent <= 0:
-					percent_html = f"<c style='color:red'>-{str('%.2f' % percent)}% </c>"
-				if change > 0:
-					change_html = f"+{change}"
-				if change != 0:
-					affected += [donor_frags[index], ref_score[index], donor_mfrags[index], mut_score[index], "<b> Donor </b>", change_html, percent_html]
-		i = 0
-		acceptor_frags = []
-		acceptor_mfrags = []
-		while i < len(acceptor_frag) - 22:
-			acceptor_frags += [acceptor_frag[i:i+23]]
-			acceptor_mfrags += [acceptor_mfrag[i:i+23]]
-			i+=1
-		side = 'Acceptor'
-		ref_score = maxent(acceptor_frags, side)
-		mut_score = maxent(acceptor_mfrags, side)
-		for index, ref_item in enumerate(ref_score):
-			if float(ref_item) > 3 or float(mut_score[index]) > 3:
-				change = float(mut_score[index]) - float(ref_item)
-				percent = (change/abs(float(ref_item))) *100
-				if percent > 0:
-					percent_html = f"<c style='color:red'>+{str('%.2f' % percent)}% </c>"
-				if percent <= 0:
-					percent_html = f"<c style='color:red'>-{str('%.2f' % percent)}% </c>"
-				if change > 0:
-					change_html = f"+{change}"
-				if change != 0:
-					affected += [donor_frags[index], ref_score[index], donor_mfrags[index], mut_score[index], "<b> Acceptor </b>", change_html, percent_html]
+		affected += _scored_splice_changes(donor_frag, donor_mfrag, 9, 'Donor')
+		affected += _scored_splice_changes(acceptor_frag, acceptor_mfrag, 23, 'Acceptor')
 	if len(affected)==0:
 		affected += ["False"]
 	return affected
@@ -1934,20 +2301,20 @@ def maxent(sequence, side):
 	"""
 	if side == "Neither":
 		return None
-	f = open("./interpreter/temp.txt",'w')
-	for item in sequence:
-		f.write(item)
-		f.write('\n')
-	f.close()
-	var = "./interpreter/temp.txt"
-	if side == "Acceptor":
-		args_test = ['/usr/bin/perl', './interpreter/score3.pl', var]
-	if side == "Donor":
-		args_test = ['/usr/bin/perl', './interpreter/score5.pl', var]
-	pipe = subprocess.Popen(args_test, stdout=subprocess.PIPE)
-	out = pipe.communicate()
-	nums = re.findall(r"[-+]?\d*\.\d+|\d+",str(out))
-	return nums
+	script = "score3.pl" if side == "Acceptor" else "score5.pl"
+	project_dir = os.path.dirname(interpreter_dir)
+	# A file per call: concurrent requests must not read each other's sequences.
+	with tempfile.NamedTemporaryFile("w", suffix=".txt") as sequences:
+		sequences.write("\n".join(sequence) + "\n")
+		sequences.flush()
+		# The scoring scripts load their models relative to the project directory.
+		completed = subprocess.run(
+			["/usr/bin/perl", os.path.join("interpreter", script), sequences.name],
+			cwd=project_dir,
+			stdout=subprocess.PIPE,
+			universal_newlines=True,
+		)
+	return [line.split()[-1] for line in completed.stdout.splitlines() if line.strip()]
 
 
 
@@ -2129,6 +2496,8 @@ def easy_align(ref, mut, mutype, frame_shift, single=False):
 			index = len(mut) - 3685
 			changes += ['STOP', index]
 			start_index = re.findall("\d+", changes[0])
+			if len(start_index) == 0:
+				return changes, alignment, ptc
 			index_minus1 = lst.index(changes[0][0])
 			start_aa1 = lst[index_minus1 + 1]
 			index_minus1 = lst.index(changes[0][len(changes[0])-1])
@@ -2160,6 +2529,61 @@ def easy_align(ref, mut, mutype, frame_shift, single=False):
 
 
 
+def _exon_span(exon_positions, exon):
+	"""Returns (first, last) c. positions of a 1-based exon number."""
+	return exon_positions[exon - 1][1], exon_positions[exon - 1][2]
+
+
+def _deletion_boundary_change(refcdna, aa_ref, start, end):
+	"""
+	Returns a string describing the protein change at the junction left by removing c.start..c.end.
+
+	Translates the joined transcript and compares it with the reference, so the answer does not
+	depend on the phase of the junction. The removed length must be a multiple of 3.
+	"""
+	cds = refcdna[244:]
+	aa_skip = translate(cds[:start - 1] + cds[end:])
+	removed_residues = (end - start + 1) // 3
+	i = 0
+	while i < len(aa_skip) and i < len(aa_ref) and aa_skip[i] == aa_ref[i]:
+		i += 1
+	if i >= len(aa_skip) or i >= len(aa_ref):
+		return 'No amino acid change predicted'
+	if aa_skip[i] == '*' and aa_ref[i] != '*':
+		if i + removed_residues < len(aa_ref) and aa_ref[i + removed_residues] == '*':
+			return 'No amino acid change predicted'
+		return "<c style='color:red'><b>STOP CODON CREATED</b></c>"
+	if i + removed_residues < len(aa_ref) and aa_skip[i] == aa_ref[i + removed_residues]:
+		return 'No amino acid change predicted'
+	return "%s%d%s" % (aa_ref[i], i + 1, aa_skip[i])
+
+
+def _duplication_skip_outcome(refcdna, dup_start, dup_end, left_span=None, right_span=None):
+	"""
+	Returns a string describing a transcript carrying a tandem duplication after skipping flanking exons.
+
+	The skipped exons lie outside the duplicated segment, so one copy of each is removed
+	and both copies of the duplicated segment stay in the transcript.
+	left_span and right_span are (first, last) c. positions of the exon skipped on each side.
+	"""
+	cds = refcdna[244:]
+	upstream = cds[:dup_start - 1]
+	duplicated = cds[dup_start - 1:dup_end]
+	downstream = cds[dup_end:]
+	removed = 0
+	if left_span:
+		upstream = upstream[:left_span[0] - 1] + upstream[left_span[1]:]
+		removed += left_span[1] - left_span[0] + 1
+	if right_span:
+		downstream = downstream[:right_span[0] - dup_end - 1] + downstream[right_span[1] - dup_end:]
+		removed += right_span[1] - right_span[0] + 1
+	coding_length = CODING_LENGTH + len(duplicated) - removed
+	residues_before_stop = translate(upstream + duplicated + duplicated + downstream).find('*')
+	if residues_before_stop < coding_length // 3 - 1:
+		return "<c style='color:red'><b>STOP CODON CREATED</b></c>"
+	return 'Reading frame restored; duplicated exons retained'
+
+
 def possible_skips(ex_ints, length, refcdna, frame_shift, exon_positions, mutype, num_list, aa_ref):
 	"""
 	Returns a list (len=variable) of strings:
@@ -2172,296 +2596,71 @@ def possible_skips(ex_ints, length, refcdna, frame_shift, exon_positions, mutype
 	(1) The exon bordering the left of the mutation.
 	(2) The exon bordering the right of the mutation.
 	(3) Both the exon bordering the rigth and left of the mutation.
+	(4) Two exons to the left, or two exons to the right, of a deletion.
+
+	Exons 1 and 79 are never offered: the first and last exons of a transcript cannot be skipped.
 	"""
 	if length < 32:
 		return [""]
 	if not frame_shift:
 		return ["""There is no frame shift predicted, thus exon skipping to correct the reading frame is not predicted to have a therapeutic benefit."""]
+	if len(ex_ints) == 0:
+		return []
 	if 1 in ex_ints:
-		return ["""This includes the first exon of the gene - exon skipping will not have an effect. An internal ribosome entry site has been described downstream of this deletion (<a target="_blank" href="http://www.ncbi.nlm.nih.gov/pmc/articles/PMC2663021/">PubMed</a>)."""]
+		return [FIRST_EXON_SKIP_NOTE]
 	if 79 in ex_ints:
-		return ["""This includes the last exon of the <i>DMD</i> gene. Exon skipping to restore the reading frame is not predicted to have an effect."""]
-	left_ind = min(ex_ints)-2
-	right_ind = max(ex_ints)
-	left2_ind = min(ex_ints)-3
-	right2_ind = max(ex_ints)+1
-	left2_length = 0
-	right2_length = 0
-	left_length = 0
-	right_length = 0
-	if left_ind > 0:
-		left_length = exon_positions[left_ind][2]-exon_positions[left_ind][1]+1
-	if right_ind != 79:
-		right_length = exon_positions[right_ind][2]-exon_positions[right_ind][1]+1
-	if left2_ind > 0:
-		left2_length = exon_positions[left2_ind][2]-exon_positions[left2_ind][1]+1
-	if right2_ind < 79:
-		right2_length = exon_positions[right2_ind][2]-exon_positions[right2_ind][1]+1
+		return [LAST_EXON_SKIP_NOTE]
+
+	first_exon = 2
+	last_exon = 78
+	left = min(ex_ints) - 1
+	left2 = min(ex_ints) - 2
+	right = max(ex_ints) + 1
+	right2 = max(ex_ints) + 2
+	mutation_start = min(num_list)
+	mutation_end = max(num_list)
+
+	def size(exon):
+		span = _exon_span(exon_positions, exon)
+		return span[1] - span[0] + 1
+
+	def entry(label, detail):
+		return "<c style='color:green'><b>%s</b></c><br> (%s)" % (label, detail)
+
 	skips = []
-	delta = []
-	delta2 = []
 	if mutype == "Deletion":
-		if (length + left_length) %3 == 0 and left_length != 0:
-			delta = []
-			delta2 = []				
-			cdnaskip = refcdna[0:(exon_positions[left_ind][1])+243] + refcdna[(exon_positions[left_ind][1]) + length + left_length + 243:]
-			cdnaskip = ''.join(cdnaskip)
-			aa_skip = translate(cdnaskip[244:])
-			i = 0
-			filler = ''
-			while i < (length + left_length)/3:
-				filler += '-'
-				i+=1
-			end = (exon_positions[left_ind][1])
-			if end%3 == 1 or end%3 == 0:
-				aa_skipgap = aa_skip[0:floor(end/3)] + filler + aa_skip[floor(end/3):]
-			if end%3 == 2:
-				aa_skipgap = aa_skip[0:floor(end/3)+1] + filler + aa_skip[floor(end/3)+1:]					
-			aa_skipgap = ''.join(aa_skipgap)
-			delta, align, PTC = easy_align(aa_ref, aa_skipgap, mutype, frame_shift)
-			for index, item in enumerate(delta):
-				if type(item) != int and '-' not in item:
-					if item != 'STOP':
-						delta2+=[item]
-				try:
-					if item == 'STOP' and delta[index+1] != 3686:
-						delta2+=["<c style='color:red'><b>STOP CODON CREATED</b></c>"]
-				except:
-					pass
-			if len(delta2) == 0:
-				delta2+=['No amino acid change predicted']				
-			temp = "<c style='color:green'><b>Exon ", str(left_ind +1), "</b></c><br> (Change at boundary: ", delta2[0], ")"
-			temp = ''.join(temp)
-			skips += [temp]
-		if (length + right_length) % 3 == 0 and right_length != 0:
-			delta = []
-			delta2 = []				
-			cdnaskip = refcdna[0:min(num_list) + 243] + refcdna[min(num_list) + length + right_length + 243:]
-			cdnaskip = ''.join(cdnaskip)
-			aa_skip = translate(cdnaskip[244:])
-			i = 0
-			filler = ''
-			while i < (length + right_length)/3:
-				filler += '-'
-				i += 1
-			aa_skipgap = aa_skip[0:floor(min(num_list)/3)] + filler + aa_skip[floor(min(num_list)/3):]
-			end = min(num_list)
-			if end%3 == 1:
-				aa_skipgap = aa_skip[0:floor(end/3)] + filler + aa_skip[floor(end/3):]
-			if end%3 == 2:
-				aa_skipgap = aa_skip[0:floor(end/3)+1] + filler + aa_skip[floor(end/3)+1:]
-			aa_skipgap = ''.join(aa_skipgap)
-			delta, align, PTC = easy_align(aa_ref, aa_skipgap, mutype, frame_shift)
-			for index, item in enumerate(delta):
-				if type(item) != int and '-' not in item:
-					if item != 'STOP':
-						delta2+=[item]
-				try:
-					if item == 'STOP' and delta[index+1] != 3686:
-						delta2+=["<c style='color:red'><b>STOP CODON CREATED</b></c>"]
-				except:
-					pass
-			if len(delta2) == 0:
-				delta2+=['No amino acid change predicted']	
-			temp = "<c style='color:green'><b>Exon ", str(right_ind+1), "</b></c><br> (Change at boundary: ", delta2[0], ")"
-			temp = ''.join(temp)
-			skips += [temp]
-		if (length + right_length + left_length)%3 == 0 and right_length != 0 and left_length != 0:
-			delta = []
-			delta2 = []				
-			cdnaskip = refcdna[0:(exon_positions[left_ind][1])+243] + refcdna[exon_positions[right_ind][2]+1+243:]
-			cdnaskip = ''.join(cdnaskip)
-			aa_skip = translate(cdnaskip[244:])
-			i = 0
-			filler = ''
-			while i < (length + right_length + left_length)/3:
-				filler += '-'
-				i+=1
-			end = (exon_positions[left_ind][1])
-			if end%3 == 1 or end%3 == 0:
-				aa_skipgap = aa_skip[0:floor(end/3)] + filler + aa_skip[floor(end/3):]
-			if end%3 == 2:
-				aa_skipgap = aa_skip[0:floor(end/3)+1] + filler + aa_skip[floor(end/3)+1:]		  
-			aa_skipgap = ''.join(aa_skipgap)
-			delta, align, PTC = easy_align(aa_ref, aa_skipgap, mutype, frame_shift)
-			for index, item in enumerate(delta):
-				if type(item) != int and '-' not in item:
-					if item != 'STOP':
-						delta2+=[item]
-				try:
-					if item == 'STOP' and delta[index+1] != 3686:
-						delta2+=["<c style='color:red'><b>STOP CODON CREATED</b></c>"]
-				except:
-					pass
-			if len(delta2) == 0:
-				delta2+=['No amino acid change predicted']	
-			temp = "<c style='color:green'><b>Exons ", str(left_ind+1), ' and ', str(right_ind + 1), "</b></c><br> (Change at boundary: ", delta2[0], ")"
-			skips += [''.join(temp)]
-		if (length + left_length + left2_length) % 3 == 0 and left2_length != 0:
-			delta = []
-			delta2 = []				
-			cdnaskip = refcdna[0:(exon_positions[left2_ind][1])+243] + refcdna[max(num_list) + 1 + 243:]
-			cdnaskip = ''.join(cdnaskip)
-			aa_skip = translate(cdnaskip[244:])
-			i = 0
-			filler = ''
-			while i < (length + left2_length + left_length)/3:
-				filler += '-'
-				i+=1
-			end = (exon_positions[left2_ind][1])
-			if end%3 == 2:
-				aa_skipgap = aa_skip[0:int(floor(end/3))] + filler + aa_skip[int(floor(end/3)):]
-			if end%3 == 1:
-				aa_skipgap = aa_skip[0:int(floor(end/3)+1)] + filler + aa_skip[int(ceil(end/3)):]		  		  
-			aa_skipgap = ''.join(aa_skipgap)
-			delta, align, PTC = easy_align(aa_ref, aa_skipgap, mutype, frame_shift)
-			for index, item in enumerate(delta):
-				print(index, item)
-				if type(item) != int and '-' not in item:
-					if item != 'STOP':
-						delta2+=[item]
-				try:
-					if item == 'STOP' and delta[index+1] != 3686:
-						delta2+=["<c style='color:red'><b>STOP CODON CREATED</b></c>"]
-				except:
-					pass
-			if len(delta2) == 0:
-				delta2+=['No amino acid change predicted']			   
-			temp = "<c style='color:green'><b>Exon ", str(left2_ind +1), ' and ', str(left_ind +1), "</b></c><br> (Change at boundary: ", delta2[0], ")"
-			temp = ''.join(temp)
-			skips += [temp]
-		if (length + right_length + right2_length) % 3 == 0 and right2_length != 0:
-			delta = []
-			delta2 = []				
-			cdnaskip = refcdna[0:min(num_list)+243] + refcdna[min(num_list) + right_length + length + right2_length + 243:]
-			cdnaskip = ''.join(cdnaskip)
-			aa_skip = translate(cdnaskip[244:])
-			i = 0
-			filler = ''
-			while i < (length + right2_length + right_length)/3:
-				filler += '-'
-				i+=1
-			end = min(num_list)
-			if end%3 == 1 or end%3 == 0:
-				aa_skipgap = aa_skip[0:floor(end/3)] + filler + aa_skip[floor(end/3):]
-			if end%3 == 2:
-				aa_skipgap = aa_skip[0:floor(end/3)+1] + filler + aa_skip[(end/3)+1:]		  
-			aa_skipgap = ''.join(aa_skipgap)
-			delta, align, PTC = easy_align(aa_ref, aa_skipgap, mutype, frame_shift)
-			for index, item in enumerate(delta):
-				if type(item) != int and '-' not in item:
-					if item != 'STOP':
-						delta2+=[item]
-				try:
-					if item == 'STOP' and delta[index+1] != 3686:
-						delta2+=["<c style='color:red'><b>STOP CODON CREATED</b></c>"]
-				except:
-					pass
-			if len(delta2) == 0:
-				delta2+=['No amino acid change predicted']				
-			temp = "<c style='color:green'><b>Exon ", str(right_ind +1), ' and ', str(right2_ind +1), "</b></c><br> (Change at boundary: ", delta2[0], ")"
-			temp = ''.join(temp)
-			skips += [temp]					   
+		has_left = left >= first_exon
+		has_left2 = left2 >= first_exon
+		has_right = right <= last_exon
+		has_right2 = right2 <= last_exon
+		candidates = []
+		if has_left:
+			candidates.append(("Exon %d" % left, left, None))
+		if has_right:
+			candidates.append(("Exon %d" % right, None, right))
+		if has_left and has_right:
+			candidates.append(("Exons %d and %d" % (left, right), left, right))
+		if has_left2:
+			candidates.append(("Exon %d and %d" % (left2, left), left2, None))
+		if has_right2:
+			candidates.append(("Exon %d and %d" % (right, right2), None, right2))
+		for label, left_limit, right_limit in candidates:
+			start = _exon_span(exon_positions, left_limit)[0] if left_limit else mutation_start
+			end = _exon_span(exon_positions, right_limit)[1] if right_limit else mutation_end
+			if (end - start + 1) % 3 == 0:
+				change = _deletion_boundary_change(refcdna, aa_ref, start, end)
+				skips += [entry(label, "Change at boundary: %s" % change)]
 	if mutype == "Duplication":
-		if len(ex_ints)==1:
-			temp = "<c style='color:green'><b>Exon ", str(ex_ints[0]), "</b></c> (Only tested <i>in vitro</i>)\n"
-			temp = ''.join(temp)
-			skips += [temp]
-		if (length - left_length) % 3 == 0 and left_ind != 0:
-			delta = []
-			delta2 = []				
-			cdnaskip = refcdna[0:(exon_positions[left_ind][1])+243] + refcdna[(exon_positions[left_ind][1]) + length + left_length + 243:]
-			cdnaskip = ''.join(cdnaskip)
-			aa_skip = translate(cdnaskip[244:])
-			i = 0
-			filler = ''
-			while i < (length + left_length)/3:
-					filler += '-'
-					i+=1
-			end = (exon_positions[left_ind][1])
-			if end%3 == 2:
-				aa_skipgap = aa_skip[0:floor(end/3)] + filler + aa_skip[floor(end/3):]
-			if end%3 == 1:
-				aa_skipgap = aa_skip[0:floor(end/3)+1] + filler + aa_skip[(end/3)+1:]		  
-			aa_skipgap = ''.join(aa_skipgap)
-			delta, align, PTC = easy_align(aa_ref, aa_skipgap, mutype, frame_shift)
-			for index, item in enumerate(delta):
-				if type(item) != int and '-' not in item:
-					if item != 'STOP':
-						delta2+=[item]
-				try:
-					if item == 'STOP' and delta[index+1] != 3686:
-						delta2+=["<c style='color:red'><b>STOP CODON CREATED</b></c>"]
-				except:
-					pass
-			if len(delta2) == 0:
-				delta2+=['No amino acid change predicted']	
-			temp = "<c style='color:green'><b>Exon ", str(left_ind +1), "</b></c><br> (Change at boundary: ", delta2[0], ")"
-			temp = ''.join(temp)
-			skips += [temp]
-		if (length - right_length) % 3 == 0 and right_ind != 78:
-			delta = []
-			delta2 = []				
-			cdnaskip = refcdna[0:min(num_list) + 243] + refcdna[min(num_list) + length + right_length + 243:]
-			cdnaskip = ''.join(cdnaskip)
-			aa_skip = translate(cdnaskip[244:])
-			i = 0
-			filler = ''
-			while i < (length + right_length)/3:
-				filler += '-'
-				i += 1
-			end = min(num_list)
-			if end%3 == 1:
-				aa_skipgap = aa_skip[0:floor(end/3)] + filler + aa_skip[floor(end/3):]
-			if end%3 == 2:
-				aa_skipgap = aa_skip[0:floor(end/3)+1] + filler + aa_skip[(end/3)+1:]		  
-			aa_skipgap = ''.join(aa_skipgap)
-			delta, align, PTC = easy_align(aa_ref, aa_skipgap, mutype, frame_shift)
-			for index, item in enumerate(delta):
-				if type(item) != int and '-' not in item:
-					if item != 'STOP':
-						delta2+=[item]
-				try:
-					if item == 'STOP' and delta[index+1] != 3686:
-						delta2+=["<c style='color:red'><b>STOP CODON CREATED</b></c>"]
-				except:
-					pass
-			if len(delta2) == 0:
-				delta2+=['No amino acid change predicted']	
-			temp = "<c style='color:green'><b>Exon ", str(right_ind+1), "</b></c><br> (Change at boundary: ", delta2[0], ")"
-			temp = ''.join(temp)
-			skips += [temp]
-		if (length - (right_length + left_length))%3 == 0 and left_ind != 0 and right_ind != 78:
-			delta = []
-			delta2 = []				
-			cdnaskip = refcdna[0:(exon_positions[left_ind][1])+243] + refcdna[exon_positions[right_ind][2]+1+243:]
-			cdnaskip = ''.join(cdnaskip)
-			aa_skip = translate(cdnaskip[244:])
-			i = 0
-			filler = ''
-			while i < (length + right_length + left_length)/3:
-				filler += '-'
-				i+=1
-			end = min(num_list)
-			if end%3 == 1:
-				aa_skipgap = aa_skip[0:floor(end/3)] + filler + aa_skip[floor(end/3):]
-			if end%3 == 2:
-				aa_skipgap = aa_skip[0:floor(end/3)+1] + filler + aa_skip[(end/3)+1:]		  
-			aa_skipgap = ''.join(aa_skipgap)
-			delta, align, PTC = easy_align(aa_ref, aa_skipgap, mutype, frame_shift)
-			for index, item in enumerate(delta):
-				if type(item) != int and '-' not in item:
-					if item != 'STOP':
-						delta2+=[item]
-				try:
-					if item == 'STOP' and delta[index+1] != 3686:
-						delta2+=["<c style='color:red'><b>STOP CODON CREATED</b></c>"]
-				except:
-					pass
-			if len(delta2) == 0:
-				delta2+=['No amino acid change predicted']		
-			temp = "<c style='color:green'><b>Exons ", str(left_ind+1), ' and ', str(right_ind + 1), "</b></c><br> (Change at boundary: ", delta2[0], ")"
-			skips += [''.join(temp)]
+		if len(ex_ints) == 1:
+			skips += ["<c style='color:green'><b>Exon %s</b></c> (Only tested <i>in vitro</i>)\n" % ex_ints[0]]
+		left_span = _exon_span(exon_positions, left) if left >= first_exon else None
+		right_span = _exon_span(exon_positions, right) if right <= last_exon else None
+		if left_span and (length - size(left)) % 3 == 0:
+			skips += [entry("Exon %d" % left, _duplication_skip_outcome(refcdna, mutation_start, mutation_end, left_span=left_span))]
+		if right_span and (length - size(right)) % 3 == 0:
+			skips += [entry("Exon %d" % right, _duplication_skip_outcome(refcdna, mutation_start, mutation_end, right_span=right_span))]
+		if left_span and right_span and (length - size(left) - size(right)) % 3 == 0:
+			skips += [entry("Exons %d and %d" % (left, right), _duplication_skip_outcome(refcdna, mutation_start, mutation_end, left_span, right_span))]
 	if max(ex_ints) < 6:
 		skips += ["""An internal ribosome entry site has been described downstream of this variant (<a target="_blank" href="http://www.ncbi.nlm.nih.gov/pmc/articles/PMC2663021/">PubMed</a>)."""]
 	return skips
@@ -2515,212 +2714,47 @@ def ese_find(cdna, refcdna, ese_list, ess_list, gen_pos, genomic_dna, length_mut
 			if ess_list[ind] not in ref_seg and item != '':
 				ress = True
 
-	ref = sf2_asf(ref_seg)
-	mut = sf2_asf(mut_seg)
-	i=1
-	change=[]
-	percent=[]
-	while i<len(ref) and i<len(mut):
-		if ref[i]!=mut[i]:
-			if ref[i]>=1.956 or mut[i]>=1.956:
-				change+=[mut[i]-ref[i]]
-				percent+=[float(((mut[i]-ref[i])/ref[i])*100)]
-		i+=2
-	if len(change)!=0:
-		abs_change = []
-		for item in change:
-			abs_change += [abs(item)]
-		mx = max(abs_change)
-		try:
-			index = change.index(mx)
-		except:
-			temp = mx - mx*2
-			index = change.index(temp)
-		perc = percent[index]
-		if perc > 0:
-			perc_sign = "+"
-		if perc < 0:
-			perc_sign = ""
-		perc = str("%.2f" % perc)
-		if perc_sign == "+":
-			perc = "<c style='color:green'>",perc_sign, perc,"%</c>"
-		if perc_sign == "":
-			perc = "<c style='color:red'>",perc_sign,perc,"%</c>"
-		perc = ''.join(perc)
-		if mx not in change:
-			mx = mx-2*mx
-		if mx > 0:
-			mx = '+', str(mx)
-			mx = ''.join(mx)
-		esef = True
-		temp = ["SF2/ASF", str(mx), perc]
-		ese_types += [temp]
-
-	ref = igm_brca1(ref_seg)
-	mut = igm_brca1(mut_seg)
-	i=1
-	change=[]
-	percent=[]
-	while i<len(ref) and i<len(mut):
-		if ref[i]!=mut[i]:
-			if ref[i]>=1.867 or mut[i]>=1.867:
-				change+=[mut[i]-ref[i]]
-				percent+=[float(((mut[i]-ref[i])/ref[i])*100)]
-		i+=2
-	if len(change)!=0:
-		abs_change = []
-		for item in change:
-			abs_change += [abs(item)]
-		mx = max(abs_change)
-		try:
-			index = change.index(mx)
-		except:
-			temp = mx - mx*2
-			index = change.index(temp)
-		perc = percent[index]
-		if perc > 0:
-			perc_sign = "+"
-		if perc < 0:
-			perc_sign = ""
-		perc = str("%.2f" % perc)
-		if perc_sign == "+":
-			perc = "<c style='color:green'>",perc_sign, perc,"%</c>"
-		if perc_sign == "":
-			perc = "<c style='color:red'>",perc_sign,perc,"%</c>"
-		perc = ''.join(perc)
-		if mx not in change:
-			mx = mx-2*mx
-		if mx > 0:
-			mx = '+', str(mx)
-			mx = ''.join(mx)
-		esef = True
-		temp = ["IgM_BRCA1", str(mx), perc]
-		ese_types += [temp]
-
-	ref = sc35(ref_seg)
-	mut = sc35(mut_seg)
-	i=1
-	change=[]
-	percent=[]
-	while i<len(ref) and i<len(mut):
-		if ref[i]!=mut[i]:
-			if ref[i]>=2.383 or mut[i]>=2.383:
-				change+=[mut[i]-ref[i]]
-				percent+=[float(((mut[i]-ref[i])/ref[i])*100)]
-		i+=2
-	if len(change)!=0:
-		abs_change = []
-		for item in change:
-			abs_change += [abs(item)]
-		mx = max(abs_change)
-		try:
-			index = change.index(mx)
-		except:
-			temp = mx - mx*2
-			index = change.index(temp)
-		perc = percent[index]
-		if perc > 0:
-			perc_sign = "+"
-		if perc < 0:
-			perc_sign = ""
-		perc = str("%.2f" % perc)
-		if perc_sign == "+":
-			perc = "<c style='color:green'>",perc_sign, perc,"%</c>"
-		if perc_sign == "":
-			perc = "<c style='color:red'>",perc_sign,perc,"%</c>"
-		perc = ''.join(perc)
-		if mx not in change:
-			mx = mx-2*mx
-		if mx > 0:
-			mx = '+', str(mx)
-			mx = ''.join(mx)
-		esef = True
-		temp = ["SC35", str(mx), perc]
-		ese_types += [temp]
-
-	ref = srp40(ref_seg)
-	mut = srp40(mut_seg)
-	i=1
-	change=[]
-	percent=[]
-	while i<len(ref) and i<len(mut):
-		if ref[i]!=mut[i]:
-			if ref[i]>=2.670 or mut[i]>=2.670:
-				change+=[mut[i]-ref[i]]
-				percent+=[float(((mut[i]-ref[i])/ref[i])*100)]
-		i+=2
-	if len(change)!=0:
-		abs_change = []
-		for item in change:
-			abs_change += [abs(item)]
-		mx = max(abs_change)
-		try:
-			index = change.index(mx)
-		except:
-			temp = mx - mx*2
-			index = change.index(temp)
-		perc = percent[index]
-		if perc > 0:
-			perc_sign = "+"
-		if perc < 0:
-			perc_sign = ""
-		perc = str("%.2f" % perc)
-		if perc_sign == "+":
-			perc = "<c style='color:green'>",perc_sign, perc,"%</c>"
-		if perc_sign == "":
-			perc = "<c style='color:red'>",perc_sign,perc,"%</c>"
-		perc = ''.join(perc)
-		if mx not in change:
-			mx = mx-2*mx
-		if mx > 0:
-			mx = '+', str(mx)
-			mx = ''.join(mx)
-		esef = True
-		temp = ["SRp40", str(mx), perc]
-		ese_types += [temp]
-
-	ref = srp55(ref_seg)
-	mut = srp55(mut_seg)
-	i=1
-	change=[]
-	percent=[]
-	while i<len(ref) and i<len(mut):
-		if ref[i]!=mut[i]:
-			if ref[i]>=2.676 or mut[i]>=2.676:
-				change+=[mut[i]-ref[i]]
-				percent+=[float(((mut[i]-ref[i])/ref[i])*100)]
-		i+=2
-	if len(change)!=0:
-		abs_change = []
-		for item in change:
-			abs_change += [abs(item)]
-		mx = max(abs_change)
-		try:
-			index = change.index(mx)
-		except:
-			temp = mx - mx*2
-			index = change.index(temp)
-		perc = percent[index]
-		if perc > 0:
-			perc_sign = "+"
-		if perc < 0:
-			perc_sign = ""
-		perc = str("%.2f" % perc)
-		if perc_sign == "+":
-			perc = "<c style='color:green'>",perc_sign, perc,"%</c>"
-		if perc_sign == "":
-			perc = "<c style='color:red'>",perc_sign,perc,"%</c>"
-		perc = ''.join(perc)
-		if mx not in change:
-			mx = mx-2*mx
-		if mx > 0:
-			mx = '+', str(mx)
-			mx = ''.join(mx)
-		esef = True			
-		temp = ["SRp55", str(mx), perc]
-		ese_types += [temp]
+	matrices = [
+		(sf2_asf, 1.956, "SF2/ASF"),
+		(igm_brca1, 1.867, "IgM_BRCA1"),
+		(sc35, 2.383, "SC35"),
+		(srp40, 2.670, "SRp40"),
+		(srp55, 2.676, "SRp55"),
+	]
+	for matrix, threshold, name in matrices:
+		motif_change = _largest_motif_change(matrix(ref_seg), matrix(mut_seg), threshold, name)
+		if motif_change:
+			esef = True
+			ese_types += [motif_change]
 	return rese, ress, esef, ese_types, ess_types
-			
+
+
+
+
+def _largest_motif_change(ref, mut, threshold, name):
+	"""
+	Returns [name, score change, percent change as HTML] for the largest change in a motif's
+	score that crosses the threshold, or None if no such change exists.
+
+	ref and mut are flat [fragment, score, fragment, score, ...] lists from a scoring matrix.
+	"""
+	changes = []
+	i = 1
+	while i < len(ref) and i < len(mut):
+		if ref[i] != mut[i] and (ref[i] >= threshold or mut[i] >= threshold):
+			changes += [(mut[i] - ref[i], ref[i])]
+		i += 2
+	if len(changes) == 0:
+		return None
+	change, ref_score = max(changes, key=lambda item: (abs(item[0]), item[0]))
+	color = 'green' if change > 0 else 'red'
+	if ref_score == 0:
+		percent_text = 'N/A'
+	else:
+		percent_text = "%+.2f%%" % ((change / ref_score) * 100)
+	change_text = "+%s" % change if change > 0 else str(change)
+	return [name, change_text, "<c style='color:%s'>%s</c>" % (color, percent_text)]
+
 
 
 
@@ -2902,6 +2936,9 @@ def aa_longform(aa, mutype, frame_shift, num_list, length_mutation, aa_ref):
 		if min(num_list)%3==2:
 			first_position += 1
 		last_position = first_position + floor(length_mutation/3)
+		stop_position = aa_ref.index('*')
+		first_position = min(first_position, stop_position)
+		last_position = min(last_position, stop_position)
 		first_aa = aa_ref[first_position]
 		last_aa = aa_ref[last_position]
 		first_aa_index = lst.index(first_aa)
@@ -2995,21 +3032,14 @@ def domain(num_list, domains):
 	temp_domains = []
 	check_repeat = []
 	indexes = []
-	for item in num_list:
-		aa_item = item/3
-		i = 2
-		while i<len(domains):
-			if aa_item == domains[i] or aa_item == domains[i+1]:
-				temp_indexes += [i]
-				i+=6
-			if aa_item >= domains[i] and aa_item <= domains[i+1]:
-				temp_indexes += [i]
-				i+=6
-			else:
-				i+=6
+	first_aa = min(num_list)/3
+	last_aa = max(num_list)/3
+	for i in range(2, len(domains), 6):
+		if domains[i] <= last_aa and domains[i+1] >= first_aa:
+			temp_indexes += [i]
+	if len(temp_indexes) == 0:
+		return ''
 	i = 0
-	if len(temp_indexes) ==0:
-		return dmns
 	while i<len(temp_indexes):
 		if temp_indexes[i] not in indexes:
 			indexes += [temp_indexes[i]]
@@ -3040,6 +3070,8 @@ def domain(num_list, domains):
 			tracker += 1
 		if temp_domains[i][1] != '' and temp_domains[i][0]:
 			if temp_domains[i][0] not in temp:
+				if temp and not temp.endswith("<br>\n"):
+					temp += ".<br>\n"
 				temp += temp_domains[i][0]
 				temp += ': '
 				tracker += 1
@@ -3152,7 +3184,7 @@ def output_statements(mut, mutype, length, aa_change, exon_numbers, part, frame_
 		if len(aa_change) == 1 and frame_shift == False:
 			missense = True
 			missense_change = aa_change[0]
-			if length < 50 or mutype == "Deletion/Insertion":
+			if mutype == "Deletion/Insertion" or length < 50:
 				chngs = ''
 				for item in long_aa_change:
 					if item == 'STOP':
@@ -3173,7 +3205,8 @@ def output_statements(mut, mutype, length, aa_change, exon_numbers, part, frame_
 				if type(item) == str:
 					if '-' not in item:
 						change += [item]
-			if len(change)>0 and len(aa_seq) < len(aa_ref):
+			if len(change)>0 and len(aa_seq) < len(aa_ref) and "STOP" in aa_change:
+				stop_index = aa_change.index("STOP")
 				change1 = change[0]
 				start = re.findall("\d+", change1)
 				start = int(start[0])
@@ -3188,18 +3221,21 @@ def output_statements(mut, mutype, length, aa_change, exon_numbers, part, frame_
 
 
 def myVariantSearch(hg):
-	import myvariant
-	mv = myvariant.MyVariantInfo()
+	"""
+	Returns a list of myvariant.info hits, or None if the service could not be queried.
+
+	ClinVar annotation is optional, so failures here are logged and never reach the user as an error.
+	"""
 	gene_symbol = "DMD"
 	query = "'%s' AND '%s'" % (hg, gene_symbol)
-	tempres = mv.query(query)
-	mvres = []
-	for item in tempres['hits']:
-		if hg in str(item):
-			mvres += [item]
-		else:
-			pass
-	return mvres
+	try:
+		import myvariant
+		mv = myvariant.MyVariantInfo()
+		tempres = mv.query(query)
+		return [item for item in tempres['hits'] if hg in str(item)]
+	except Exception:
+		logger.exception("myvariant.info lookup failed for %s", hg)
+		return None
 
 
 def testcv(entry):
@@ -3225,6 +3261,9 @@ def ClinVar(mvr, hgvs):
 
 	Uses the HGVS notation of mutation to search a static clinvar export.
 	"""
+	search_link = "<a href='https://www.ncbi.nlm.nih.gov/clinvar/?%s' target='_blank'> click here </a>" % urlencode({"term": hgvs})
+	if mvr is None:
+		return "ClinVar lookup via myVariant.info is currently unavailable, please %s to search ClinVar directly" % search_link
 	hits = 0
 	cv = ''
 	for item in mvr:
@@ -3254,7 +3293,7 @@ def ClinVar(mvr, hgvs):
 	# 			row = "<tr><td>%s</td><td>%s</td><td><a href='https://www.ncbi.nlm.nih.gov/clinvar/%s/' target='_blank'>Click</a></td></tr>" % (cv['hits'][index]['clinvar']['rcv'][0]['clinical_significance'],cv['hits'][index]['clinvar']['rcv'][0]['last_evaluated'], cv['hits'][index]['clinvar']['rcv'][0]['accession'])				
 	# 		cv_table += row
 	# 		count += 1
-	if len(cv)>0:
+	if len(cv)>0 and 'rcv' in cv:
 		cv_table = """
 		<table style="width:100%">
 			<tr>
