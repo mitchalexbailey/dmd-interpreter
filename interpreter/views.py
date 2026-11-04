@@ -1,5 +1,5 @@
 from functools import lru_cache
-from math import floor
+from math import ceil, floor
 import csv
 import os
 import pprint
@@ -1941,9 +1941,9 @@ def maxent(sequence, side):
 	f.close()
 	var = "./interpreter/temp.txt"
 	if side == "Acceptor":
-		args_test = ['perl', './interpreter/score3.pl', var]
+		args_test = ['/usr/bin/perl', './interpreter/score3.pl', var]
 	if side == "Donor":
-		args_test = ['perl', './interpreter/score5.pl', var]
+		args_test = ['/usr/bin/perl', './interpreter/score5.pl', var]
 	pipe = subprocess.Popen(args_test, stdout=subprocess.PIPE)
 	out = pipe.communicate()
 	nums = re.findall(r"[-+]?\d*\.\d+|\d+",str(out))
@@ -2310,9 +2310,9 @@ def possible_skips(ex_ints, length, refcdna, frame_shift, exon_positions, mutype
 				i+=1
 			end = (exon_positions[left2_ind][1])
 			if end%3 == 2:
-				aa_skipgap = aa_skip[0:floor(end/3)] + filler + aa_skip[floor(end/3):]
+				aa_skipgap = aa_skip[0:int(floor(end/3))] + filler + aa_skip[int(floor(end/3)):]
 			if end%3 == 1:
-				aa_skipgap = aa_skip[0:floor(end/3)+1] + filler + aa_skip[(end/3)+1:]		  
+				aa_skipgap = aa_skip[0:int(floor(end/3)+1)] + filler + aa_skip[int(ceil(end/3)):]		  		  
 			aa_skipgap = ''.join(aa_skipgap)
 			delta, align, PTC = easy_align(aa_ref, aa_skipgap, mutype, frame_shift)
 			for index, item in enumerate(delta):

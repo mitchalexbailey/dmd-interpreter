@@ -2,6 +2,7 @@ import os
 from urllib.parse import quote
 
 from flask import Flask, render_template
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from interpreter import views
 
@@ -10,6 +11,7 @@ app = Flask(
     template_folder=os.path.join(os.path.dirname(__file__), "interpreter", "templates"),
     static_folder=os.path.join(os.path.dirname(__file__), "interpreter", "static"),
 )
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
 app.add_url_rule("/", view_func=views.index, methods=["GET"])
 app.add_url_rule("/results", view_func=views.results, methods=["POST"])
